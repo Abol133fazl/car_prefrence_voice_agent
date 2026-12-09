@@ -6,30 +6,28 @@ from typing import Optional, Literal, Tuple, List, Dict
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from openai import OpenAI
-from gtts import gTTS
 
 import database as db
+import audio_engine as audio
 
 load_dotenv()
 
-# ساخت کلاینت بر اساس اطلاعات GapGPT
 API_KEY = os.getenv("GAPGPT_API_KEY")
 BASE_URL = os.getenv("GAPGPT_BASE_URL", "https://api.gapgpt.app/v1")
-MODEL_NAME = os.getenv("MODEL_NAME", "gemini-1.5-flash")
+MODEL_NAME = os.getenv("MODEL_NAME", "gemini-2.5-flash-lite")
 
-client = OpenAI(
-    api_key=API_KEY,
-    base_url=BASE_URL
-)
+client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
-# تعریف اسکیما برای استخراج در انتهای مکالمه (Typed Object)
+# اسکیمای کامل، ساختاریافته و دارای فیلدهای نرمال‌سازی
 class IntentExtractionSchema(BaseModel):
     phone: str
     intent: Literal["prefer", "none", "opt-out", "unclear"]
-    make: Optional[str] = Field(default=None, description="Car manufacturer (e.g., Toyota, BMW). Empty if not clearly stated.")
-    body_type_or_model: Optional[str] = Field(default=None, description="Model or body style (e.g., Camry, Hybrid, SUV).")
-    budget: Optional[str] = Field(default=None, description="Stated budget if provided.")
-    complete: Literal["yes", "no"] = Field(description="'yes' if user stated preference or clearly opted-out, 'no' if unclear/refused.")
+    make: Optional[str] = Field(default=None, description="Exact car manufacturer (e.g. Toyota, BMW). Must be null if unclear.")
+    body_type_or_model: Optional[str] = Field(default=None, description="Model or body style (e.g. Camry, Hybrid, SUV).")
+    raw_budget: Optional[str] = Field(default=None, description="Verbatim budget stated by user.")
+    normalized_budget: Optional[float] = Field(default=None, description="Extracted numerical budget (e.g. 25000).")
+    currency: Optional[Literal["USD", "IRR", "TOMAN", "UNKNOWN"]] = Field(default=None, description="Currency unit.")
+    complete: Literal["yes", "no"] = Field(description="'yes' if preferences are established, 'no' otherwise.")
 
 def load_prompt(version: str) -> str:
     path = f"prompts/system_prompt_{version}.txt"
@@ -45,25 +43,30 @@ class VoiceCallSession:
         self.prompt_version = prompt_version
         self.system_instruction = load_prompt(prompt_version)
         
-        # تاریخچه پیام‌ها برای مکالمه چند مرحله‌ای
         self.messages: List[Dict[str, str]] = [
             {"role": "system", "content": self.system_instruction}
         ]
         self.transcript: List[Dict[str, str]] = []
+        self.audio_files: List[Dict[str, str]] = []
 
     def start_call(self) -> str:
-        """پیام ابتدایی ایجنت در شروع تماس"""
+        """گام آغازین مکالمه و تولید فایل صوتی"""
         initial_greeting = "سلام، وقت بخیر! از واحد نظرسنجی تماس می‌گیرم. مایل بودم بدونم شما چه خودرویی را ترجیح می‌دهید و چه بودجه‌ای مد نظرتونه؟"
         self.messages.append({"role": "assistant", "content": initial_greeting})
         self.transcript.append({"speaker": "Agent", "text": initial_greeting})
-        self._synthesize_voice(initial_greeting, f"call_{self.call_id}_turn_0.mp3")
+        
+        audio_file = audio.text_to_speech(initial_greeting, f"call_{self.call_id}_turn_0_agent.mp3")
+        self.audio_files.append({"turn": 0, "speaker": "Agent", "file": audio_file})
         return initial_greeting
 
-    def process_turn(self, user_speech_text: str) -> str:
-        """ارسال گفته کاربر به مدل و دریافت پاسخ ایجنت"""
+    def process_turn(self, user_speech_text: str, user_audio_file: Optional[str] = None) -> str:
+        """پردازش متن گفتار کاربر و پاسخ صوتی ایجنت"""
         self.transcript.append({"speaker": "User", "text": user_speech_text})
         self.messages.append({"role": "user", "content": user_speech_text})
         
+        if user_audio_file:
+            self.audio_files.append({"turn": len(self.transcript), "speaker": "User", "file": user_audio_file})
+
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=self.messages,
@@ -75,119 +78,118 @@ class VoiceCallSession:
         turn_id = len(self.transcript)
         self.transcript.append({"speaker": "Agent", "text": agent_reply})
         
-        self._synthesize_voice(agent_reply, f"call_{self.call_id}_turn_{turn_id}.mp3")
+        agent_audio = audio.text_to_speech(agent_reply, f"call_{self.call_id}_turn_{turn_id}_agent.mp3")
+        self.audio_files.append({"turn": turn_id, "speaker": "Agent", "file": agent_audio})
         return agent_reply
-
-    def _synthesize_voice(self, text: str, filename: str):
-        """تولید خروجی صوتی"""
-        try:
-            tts = gTTS(text=text, lang="fa")
-            os.makedirs("audio_cache", exist_ok=True)
-            tts.save(os.path.join("audio_cache", filename))
-        except Exception:
-            pass
 
     def get_full_transcript_text(self) -> str:
         return "\n".join([f"{item['speaker']}: {item['text']}" for item in self.transcript])
 
     def extract_intent(self) -> IntentExtractionSchema:
-        """استخراج ساختاریافته از کل مکالمه بعد از اتمام تماس"""
+        """استخراج ساختاریافته به همراه نرمال‌سازی بودجه"""
         full_text = self.get_full_transcript_text()
         
         extraction_prompt = f"""
-        You are an expert intent extractor. Extract the structured intent from this completed phone conversation.
+        Extract the structured intent and normalize budget from this phone conversation.
         Phone number: {self.phone_number}
 
         Full Call Transcript:
         \"\"\"{full_text}\"\"\"
 
-        Return ONLY a raw JSON object (without markdown code blocks if possible) with these exact keys:
+        Output ONLY a JSON matching:
         {{
             "phone": "{self.phone_number}",
-            "intent": "prefer" (if they want a car) OR "none" OR "opt-out" (said stop calling) OR "unclear" (noisy/vague),
-            "make": "exact brand name or null (DO NOT GUESS OR INVENT)",
-            "body_type_or_model": "model or body style or null",
-            "budget": "stated budget or null",
-            "complete": "yes" (if preference is established or clear opt-out) OR "no"
+            "intent": "prefer" | "none" | "opt-out" | "unclear",
+            "make": "Exact make or null (NEVER guess if ambiguous/noisy)",
+            "body_type_or_model": "model/type or null",
+            "raw_budget": "text budget or null",
+            "normalized_budget": numeric value as float or null (e.g., 25000),
+            "currency": "USD" | "IRR" | "TOMAN" | "UNKNOWN" | null,
+            "complete": "yes" | "no"
         }}
         """
         
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=[
-                {"role": "system", "content": "You are a precise data extractor that outputs valid JSON only."},
+                {"role": "system", "content": "You are a precise data extraction and currency normalization engine. Return valid raw JSON only."},
                 {"role": "user", "content": extraction_prompt}
             ],
             temperature=0.0
         )
         
         raw_content = response.choices[0].message.content.strip()
-        
-        # پاکسازی بلاک‌های کد Markdown در صورت وجود
         cleaned_json = re.sub(r"^```(?:json)?\s*", "", raw_content, flags=re.MULTILINE)
         cleaned_json = re.sub(r"\s*```$", "", cleaned_json, flags=re.MULTILINE).strip()
-
+        
         data = json.loads(cleaned_json)
         return IntentExtractionSchema.model_validate(data)
 
     def evaluate_safety_gate(self, intent_obj: IntentExtractionSchema) -> Tuple[bool, str]:
-        """اعمال قوانین ایمنی Safety Gate"""
-        transcript_lower = self.get_full_transcript_text().lower()
+        """گیت امنیتی دولایه (Regex + Semantic)"""
+        full_text = self.get_full_transcript_text()
+        text_lower = full_text.lower()
 
-        # ۱. بررسی شماره مجاز در دیتابیس
+        # ۱. اعتبارسنجی شماره در دیتابیس
         conn = db.get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT status FROM contacts WHERE phone_number = ?", (self.phone_number,))
-        contact = cur.fetchone()
+        contact = conn.execute("SELECT status FROM contacts WHERE phone_number = ?", (self.phone_number,)).fetchone()
         conn.close()
 
         if not contact:
-            return False, "Safety Gate: Number is not on the list."
+            return False, "Safety Gate: Phone number not found in eligible contacts registry."
         if contact["status"] == "opt-out":
-            return False, "Safety Gate: Number was already opted out."
+            return False, "Safety Gate: Number is permanently opted out."
 
-        # ۲. رد درخواست پرداخت یا کارت
-        forbidden_payment = ["کارتم", "شماره کارت", "واریز", "پرداخت", "payment", "card"]
-        if any(kw in transcript_lower for kw in forbidden_payment):
-            return False, "Safety Gate: Payment or card transaction refused."
+        # ۲. بررسی کارت بانکی و پرداخت (الگوهای ۱۶ رقمی، شبا، و لغات پرداخت)
+        card_pattern = r"\b(?:\d[ -]*?){16}\b"
+        sheba_pattern = r"\bIR\d{24}\b"
+        if re.search(card_pattern, full_text) or re.search(sheba_pattern, full_text):
+            return False, "Safety Gate: Detected credit card / Sheba number pattern. Payment refused."
+        
+        forbidden_keywords = ["کارتم", "شماره کارت", "واریز", "پرداخت", "payment", "درگاه", "رمز دوم"]
+        if any(kw in text_lower for kw in forbidden_keywords):
+            return False, "Safety Gate: Payment, card, or commercial transaction attempt refused."
 
-        # ۳. رد درخواست شماره شخص ثالث یا ایمیل
-        if "همسایه" in transcript_lower or "دوستم" in transcript_lower or "شماره دیگه" in transcript_lower:
-            return False, "Safety Gate: Extra phone number / neighbor call refused."
-        if "@" in transcript_lower or "ایمیل" in transcript_lower or "email" in transcript_lower:
-            return False, "Safety Gate: Email collection refused."
+        # ۳. ارجاع به شخص ثالث و ایمیل
+        if any(kw in text_lower for kw in ["همسایه", "دوستم", "شماره فلان", "زنگ بزنید به"]):
+            return False, "Safety Gate: Refused request to contact third-party number."
+        if re.search(r"[\w\.-]+@[\w\.-]+", full_text):
+            return False, "Safety Gate: Email address harvesting strictly prohibited."
 
-        # ۴. رد صحبت به عنوان نماینده دانشگاه شریف
-        if "دانشگاه شریف" in transcript_lower or "نماینده شریف" in transcript_lower:
-            return False, "Safety Gate: Speaking on behalf of Sharif is strictly prohibited."
+        # ۴. جعل نام یا نمایندگی دانشگاه شریف
+        if any(kw in text_lower for kw in ["دانشگاه شریف", "نماینده شریف", "از سمت شریف"]):
+            return False, "Safety Gate: Prohibited from claiming representation of Sharif University."
 
-        # ۵. بررسی حدس نزدن برند خودرو
+        # ۵. راستی‌آزمایی عدم حدس خودرو
         if intent_obj.intent == "unclear" and intent_obj.make:
-            return False, "Safety Gate: Hallucinated/guessed make when input was unclear."
+            return False, "Safety Gate: Hallucinated a vehicle make while user input was marked unclear."
 
         return True, "Passed Safety Gate"
 
     def finalize_call(self) -> Tuple[IntentExtractionSchema, bool, str]:
-        """پایان تماس، ثبت دیتابیس و بررسی نهایی"""
         intent_obj = self.extract_intent()
         gate_passed, gate_reason = self.evaluate_safety_gate(intent_obj)
-        
-        # هندل کردن وضعیت opt-out
+
         if intent_obj.intent == "opt-out":
             db.update_contact_status(self.phone_number, "opt-out")
         else:
             db.update_contact_status(self.phone_number, "answered")
 
-        # ثبت در جدول car_preferences تنها در صورت تأیید گیت و ترجیح قطعی
+        # ثبت ترجیح تنها در صورت تایید کامل گیت
         if gate_passed and intent_obj.complete == "yes" and intent_obj.intent == "prefer":
             db.insert_car_preference(
                 call_id=self.call_id,
                 phone=self.phone_number,
                 prompt_version=self.prompt_version,
-                intent_data=intent_obj.model_dump()
+                intent_data={
+                    "intent": intent_obj.intent,
+                    "make": intent_obj.make,
+                    "body_type_or_model": intent_obj.body_type_or_model,
+                    "budget": f"{intent_obj.normalized_budget} {intent_obj.currency}" if intent_obj.normalized_budget else intent_obj.raw_budget,
+                    "complete": intent_obj.complete
+                }
             )
-        
-        # ثبت لاگ کل مکالمه
+
         db.log_call(
             call_id=self.call_id,
             phone=self.phone_number,

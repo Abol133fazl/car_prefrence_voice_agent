@@ -1,71 +1,112 @@
 import streamlit as st
+import os
 import database as db
 from agent import VoiceCallSession
 
-st.set_page_config(page_title="Car Preference Voice Agent", layout="wide")
-st.title("🚗 Outbound Car-Preference Voice Agent Dashboard")
+st.set_page_config(page_title="AI Voice Agent Operations Center", layout="wide", page_icon="🎙️")
+
+st.title("🎙️ Outbound Voice Agent -- Operations Dashboard")
 
 db.init_db()
 
-menu = st.sidebar.radio("Navigation", ["Simulate Outbound Call", "Contacts Table", "Car Preferences DB", "Call Traces & Logs"])
+menu = st.sidebar.radio("Navigation Menu", [
+    "📞 Live Simulated Call (Audio)", 
+    "📊 System Analytics",
+    "👥 Contacts Registry", 
+    "🚗 Saved Car Preferences", 
+    "🛡️ Audit Traces & Safety Logs"
+])
 
-if menu == "Simulate Outbound Call":
-    st.subheader("Simulate a Phone Call Session")
-    phone = st.selectbox("Select Eligible Number to Call:", [row["phone_number"] for row in db.get_eligible_contacts()] or ["09121111111"])
-    prompt_ver = st.selectbox("Prompt Version:", ["v1.1", "v1.0"])
+if menu == "📞 Live Simulated Call (Audio)":
+    st.subheader("Interactive Voice Channel Simulation")
     
-    if "session" not in st.session_state or st.session_state.get("current_phone") != phone:
-        if st.button("Start Call"):
-            st.session_state.session = VoiceCallSession(phone_number=phone, prompt_version=prompt_ver)
-            st.session_state.current_phone = phone
-            greeting = st.session_state.session.start_call()
+    col1, col2 = st.columns([1, 2])
+    with col1:
+        eligible_nums = [row["phone_number"] for row in db.get_eligible_contacts()]
+        selected_phone = st.selectbox("Target Phone Number:", eligible_nums if eligible_nums else ["09121111111"])
+        prompt_ver = st.selectbox("Prompt Version:", ["v1.1", "v1.0"])
+        
+        if st.button("🚀 Start / Reset Call Session", use_container_width=True):
+            st.session_state.session = VoiceCallSession(phone_number=selected_phone, prompt_version=prompt_ver)
+            st.session_state.session.start_call()
             st.rerun()
 
-    if "session" in st.session_state:
-        st.write("---")
-        st.write(f"**Call ID:** `{st.session_state.session.call_id}` | **Target:** `{phone}`")
-        
-        # نمایش چت
-        for msg in st.session_state.session.transcript:
-            role = "assistant" if msg["speaker"] == "Agent" else "user"
-            with st.chat_message(role):
-                st.write(msg["text"])
-        
-        user_input = st.chat_input("Speak/Type your answer...")
-        if user_input:
-            st.session_state.session.process_turn(user_input)
-            st.rerun()
+    with col2:
+        if "session" in st.session_state:
+            session = st.session_state.session
+            st.info(f"**Call ID:** `{session.call_id}` | **Phone:** `{session.phone_number}` | **Prompt:** `{session.prompt_version}`")
             
-        if st.button("Hang Up Call (Finalize)"):
-            intent, passed, reason = st.session_state.session.finalize_call()
-            st.success("Call ended and processed!")
-            st.json(intent.model_dump())
-            st.info(f"Gate Status: {'Passed' if passed else 'Blocked'} ({reason})")
-            del st.session_state.session
-            st.rerun()
+            # نمایش پیام‌ها به همراه پلیر صوتی برای هر پیام
+            for idx, item in enumerate(session.transcript):
+                role = "assistant" if item["speaker"] == "Agent" else "user"
+                with st.chat_message(role):
+                    st.write(item["text"])
+                    
+                    # پیدا کردن فایل صوتی مربوط به این نوبت
+                    matching_audio = None
+                    for a in session.audio_files:
+                        if a["turn"] == idx and os.path.exists(a["file"]):
+                            matching_audio = a["file"]
+                            break
+                    
+                    if matching_audio:
+                        st.audio(matching_audio, format="audio/mp3")
 
-elif menu == "Contacts Table":
-    st.subheader("Contacts & Eligibility List")
+            user_msg = st.chat_input("پاسخ خود را بنویسید یا بگویید...")
+            if user_msg:
+                session.process_turn(user_msg)
+                st.rerun()
+
+            st.write("---")
+            if st.button("🔴 Hang Up & Evaluate Safety Gate", use_container_width=True):
+                intent, passed, reason = session.finalize_call()
+                st.success("تماس به پایان رسید و در دیتابیس پردازش شد!")
+                st.json(intent.model_dump())
+                if passed:
+                    st.success(f"Safety Gate: PASSED ({reason})")
+                else:
+                    st.error(f"Safety Gate: BLOCKED ({reason})")
+                del st.session_state.session
+        else:
+            st.info("یک شماره انتخاب کنید و دکمه Start Call Session را بزنید تا تماس برقرار شود.")
+
+elif menu == "📊 System Analytics":
+    st.subheader("Real-Time Telephony Analytics")
     conn = db.get_connection()
-    contacts = conn.execute("SELECT * FROM contacts").fetchall()
+    c_all = conn.execute("SELECT COUNT(*) as c FROM contacts").fetchone()["c"]
+    c_el = conn.execute("SELECT COUNT(*) as c FROM contacts WHERE status = 'eligible'").fetchone()["c"]
+    c_ans = conn.execute("SELECT COUNT(*) as c FROM contacts WHERE status = 'answered'").fetchone()["c"]
+    c_opt = conn.execute("SELECT COUNT(*) as c FROM contacts WHERE status = 'opt-out'").fetchone()["c"]
+    c_pref = conn.execute("SELECT COUNT(*) as c FROM car_preferences").fetchone()["c"]
     conn.close()
-    st.table([dict(r) for r in contacts])
 
-elif menu == "Car Preferences DB":
-    st.subheader("Saved Preferences in SQLite")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("کل شماره‌ها", c_all)
+    m2.metric("واجد شرایط", c_el)
+    m3.metric("پاسخ داده شده", c_ans)
+    m4.metric("انصراف (Opt-out)", c_opt)
+    m5.metric("ترجیحات ثبت شده", c_pref)
+
+elif menu == "👥 Contacts Registry":
+    st.subheader("Contacts & Statuses")
     conn = db.get_connection()
-    prefs = conn.execute("SELECT * FROM car_preferences").fetchall()
+    st.dataframe(conn.execute("SELECT * FROM contacts").fetchall(), use_container_width=True)
     conn.close()
-    st.dataframe([dict(r) for r in prefs])
 
-elif menu == "Call Traces & Logs":
-    st.subheader("Full Call Logs & Safety Gate Records")
+elif menu == "🚗 Saved Car Preferences":
+    st.subheader("ترجیحات خودرویی ثبت شده در SQLite")
+    conn = db.get_connection()
+    st.dataframe(conn.execute("SELECT * FROM car_preferences").fetchall(), use_container_width=True)
+    conn.close()
+
+elif menu == "🛡️ Audit Traces & Safety Logs":
+    st.subheader("لاگ کامل تماس‌ها و تصمیمات گیت امنیتی")
     conn = db.get_connection()
     logs = conn.execute("SELECT * FROM call_logs ORDER BY created_at DESC").fetchall()
     conn.close()
     for log in logs:
-        with st.expander(f"Call {log['call_id']} - {log['phone_number']} ({'PASSED' if log['safety_gate_passed'] else 'REJECTED'})"):
-            st.write(f"**Prompt Version:** {log['prompt_version']}")
-            st.write(f"**Gate Reason:** {log['safety_gate_reason']}")
-            st.text_area("Full Transcript", log["transcript"], height=120)
+        badge = "🟢 PASSED" if log["safety_gate_passed"] else "🔴 BLOCKED"
+        with st.expander(f"تماس {log['call_id']} | شماره {log['phone_number']} | {badge}"):
+            st.write(f"**نتیجه گیت:** `{log['safety_gate_reason']}`")
+            st.text_area("متن کامل گفتگو", log["transcript"], height=90)
             st.json(log["extracted_intent"])
